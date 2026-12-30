@@ -1,0 +1,9 @@
+{
+  "product": "vulpy-commerce",
+  "edition": "core",
+  "exporter": "scripts/lib/release-export.mjs",
+  "artifactTool": "scripts/lib/release-artifacts.mjs",
+  "sourceRevision": "v1.0.1-source",
+  "exportedAt": "2026-12-30T15:32:20.490Z",
+  "resolvedPackages": []
+}

@@ -1,0 +1,10 @@
+# Security checksums for security-critical files
+# Generated: 2026-12-30
+# Purpose: Detect agent tampering before container starts
+#
+# If these checksums don't match at entrypoint, the container exits.
+# To update: regenerate with `python3 scripts/generate-checksums.py`
+
+scripts/vulpy-agent-cmd-server.py:sha256:d1b1059947485d3b3e842a9ad2ed7837ea2113b266f776a9465a8f13e3fd6d6d
+scripts/hermes-fox-entrypoint.sh:sha256:8d1cc1060af242dfb185368f4c4cba6cbc0fcfb6b8ff22b688a27581fa3728f8
+docker-compose.hermes.yml:sha256:29b31a74fe0171ce55928124df40a889067b3ba2f5765fd0261cc95a1f3ee93b

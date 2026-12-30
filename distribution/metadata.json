@@ -1,0 +1,10 @@
+{
+  "attestation": "placeholder",
+  "build_timestamp": "v1.0.1",
+  "edition": "core",
+  "image_target": "core",
+  "manifest_digest": "7b08c95ab1975b30495103d75021d9af44e6fec00373a8e8fc4650235bd00f89",
+  "package_set": [],
+  "schema": 1,
+  "source_revision": "f81f14e770422f38e424150318d2b44a8896ea41"
+}

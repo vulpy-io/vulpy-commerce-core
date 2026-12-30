@@ -1,0 +1,886 @@
+# Custom Hermes / Fox-in-the-Box image extending the stock cloud image.
+# Adds:
+#   - gh CLI (GitHub CLI) for repo/PR/issue management from inside the agent
+#   - Developer toolbelt: postgresql-client, redis-tools, ripgrep, yq, unzip, tree, bc
+#   - crawl4ai + Playwright Chromium for deep-crawl research
+#   - agent-browser + local Chromium for Fox's visual browser automation
+#
+# Build: docker compose -f docker-compose.hermes.yml build
+# Or:    pnpm vulpy hermes up  (after changing docker-compose.hermes.yml to use build:)
+
+# Pinned 2026-12-14: ghcr.io/fox-in-the-box-ai/cloud:v0.9.0 (== :stable == :latest)
+# → @sha256:9d9a6e29e2e310d600fa9247ad45fd290d6bb33805c5457ce7778faa68a450fc
+# (tag `stable` is a MOVING tag — upstream bumps break patcher anchors and the
+# build fails "changed shape — update the patcher", which is the safety design
+# but a surprise on rebuild). Bump deliberately and re-run the patcher
+# self-test (.github/workflows/patcher-self-test.yml); do not move :stable
+# unpinned. Provenance: resolved live from ghcr.io registry API 2026-12-14;
+# amd64 image config created 2026-12-12T16:07:36Z (no commit labels in config).
+#
+# Previous pin: @sha256:4e073949e5e18e85c15c0db4934db8e61878244ecbc5665c45d5562296c8933f
+# (v0.7.59 / runtime v0.52.0 / Node 24 / Python 3.11, created 2026-07-10).
+# v0.9.0 moves to Node 26 and Python 3.14 — see the sitecustomize layer below.
+
+# Build fingerprint for auto-rebuild-on-up (VULPY_HERMES_AUTO_REBUILD).
+# Stamped at build time by scripts/vulpy-hermes-rebuild.sh; read by
+# scripts/lib/hermes-build-fingerprint.sh to decide staleness. `unknown`
+# marks images built without the stamp (pre-2026-08-14) → treated as stale.
+ARG VULPY_BUILD_FINGERPRINT=unknown
+ARG VULPY_EDITION=core
+FROM ghcr.io/fox-in-the-box-ai/cloud@sha256:9d9a6e29e2e310d600fa9247ad45fd290d6bb33805c5457ce7778faa68a450fc
+
+# Stamp the build fingerprint (must be after FROM — LABEL is invalid pre-FROM).
+# Re-declare the ARG here: an ARG before FROM is global-only and out of scope
+# inside the stage, so without this the LABEL value is always empty and the
+# image never matches the tree fingerprint (every `hermes up` rebuilds).
+ARG VULPY_BUILD_FINGERPRINT
+ARG VULPY_EDITION
+RUN case "${VULPY_EDITION}" in core|pro) ;; *) \
+      echo "VULPY_EDITION must be exactly core or pro, got: ${VULPY_EDITION}" >&2; \
+      exit 1; \
+    esac
+LABEL vulpy.hermes.build_fingerprint="${VULPY_BUILD_FINGERPRINT}" \
+      vulpy.hermes.edition="${VULPY_EDITION}" \
+      vulpy.hermes.image_target="${VULPY_EDITION}"
+
+# The exporter supplies an empty directory for Core and the declared package
+# payloads for Pro. Packages are content bundles, not independently runnable
+# image targets.
+COPY distribution/packages /opt/vulpy/packages
+COPY distribution/metadata.json /app/hermes-agent/release-metadata.json
+
+# Stamp the WebUI VERSION from the same fingerprint so the service-worker shell
+# cache (hermes-shell-<WEBUI_VERSION>) busts on EVERY rebuild. Without this the
+# version falls back to 'unknown' → constant CACHE_NAME → the browser serves
+# pre-rebuild ui.js/messages.js forever (no bus emits, no short-path).
+RUN mkdir -p /app/hermes-agent && \
+    printf '%s' "${VULPY_BUILD_FINGERPRINT}" > /app/hermes-agent/VERSION
+
+USER root
+
+# Fail fast on pipeline failures (hadolint DL4006): RUN commands using pipes
+# (curl | dd, curl | grep | sed) must abort on upstream errors instead of
+# silently consuming partial output.
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+# Fox runs as the non-root `foxinthebox` user (HOME=/app), while image builds
+# run as root. Use Hermes' supported shared Playwright cache instead of either
+# user's HOME so the baked browsers are available at runtime and survive a
+# container recreate without a provider credential or first-use download.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/hermes/.playwright
+
+# Python runtime split (v0.9.0): the base ships its own virtualenv at
+# /app/hermes-agent/.venv and supervisord runs gateway/WebUI from it
+# (PATH=/app/hermes-agent/.venv/bin:…, PYTHONPATH=/data/apps/hermes-agent).
+# "pip install" therefore has TWO possible destinations, and picking the wrong
+# one produces a library that exists but is never imported:
+#
+#   * Hermes runtime deps (mem0ai, qdrant-client, per-Hermes Playwright) →
+#     the venv.
+#   * Vulpy research/CI toolbelt (crawl4ai, graphifyy, Playwright browsers) →
+#     system python. The CLIs land on /usr/local/bin, which is on the
+#     supervisord PATH, and nothing imports them from the Hermes venv.
+#
+# Build-only ARG (not ENV) — the path must not leak into the runtime env.
+ARG HERMES_VENV_PY=/app/hermes-agent/.venv/bin/python
+
+# ---------------------------------------------------------------------------
+# Developer toolbelt
+#   - gh          : GitHub CLI — repo, PR, issue, release, workflow management
+#   - openssh-client : ssh/scp/sftp for remote VPS ops + git-over-ssh; the
+#                      paramiko fallback (fox-remote-ssh-paramiko skill) stays
+#                      for hosts where ssh is unavailable
+#   - rsync       : efficient file transfer over ssh (template copies, backups)
+#   - postgresql-client : psql for direct DB inspection and migration checks
+#   - redis-tools : redis-cli for cache inspection / flush
+#   - ripgrep     : rg — fast content search (used by Hermes search_files)
+#   - yq          : YAML/JSON/TOML processor — Compose and config editing
+#   - unzip tree bc wget : utility belt
+# ---------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    # gh CLI via GitHub's official apt repo
+    gnupg \
+    acl \
+    && mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+       | dd of=/etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+       > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+       gh \
+       openssh-client \
+       rsync \
+       postgresql-client \
+       redis-tools \
+       ripgrep \
+       unzip \
+       tree \
+       bc \
+       wget \
+    && rm -rf /var/lib/apt/lists/*
+
+# yq — lightweight YAML/JSON/TOML processor (static binary, no apt package needed)
+#
+# Pinned: a `releases/latest` lookup makes the image build depend on whatever
+# GitHub served that minute, so a compromised or re-tagged release would ship
+# silently. The version AND the upstream sha256 are fixed here; the digest was
+# computed from the v4.44.3 release asset
+# (https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64)
+# and cross-checked against that release's published `checksums` file.
+# Bumping yq = bump BOTH ARGs and re-verify the digest.
+ARG YQ_VERSION=v4.44.3
+ARG YQ_SHA256=a2c097180dd884a8d50c956ee16a9cec070f30a7947cf4ebf87d5f36213e9ed7
+RUN curl -fsSL "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" \
+       -o /usr/local/bin/yq \
+    && echo "${YQ_SHA256}  /usr/local/bin/yq" | sha256sum -c - \
+    && chmod +x /usr/local/bin/yq
+
+# Install Playwright system dependencies + common crawl4ai runtime deps
+# NOTE: Debian 13 renamed several packages with t64 suffix (time64 transition)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libglib2.0-0t64 \
+    libnss3 \
+    libnspr4 \
+    libdbus-1-3 \
+    libatk1.0-0t64 \
+    libatk-bridge2.0-0t64 \
+    libcups2t64 \
+    libdrm2 \
+    libxcb1 \
+    libxkbcommon0 \
+    libx11-6 \
+    libxcomposite1 \
+    libxdamage1 \
+    libxext6 \
+    libxfixes3 \
+    libxrandr2 \
+    libgbm1 \
+    libpango-1.0-0 \
+    libcairo2 \
+    libasound2t64 \
+    libatspi2.0-0t64 \
+    # python3.13-venv: ensurepip bootstrap for test.sh auto-selection of python3.13
+    python3.13-venv \
+    && rm -rf /var/lib/apt/lists/*
+# Create /etc/ssh so workspace tests that probe system-root paths work in this
+# container (test_remote_terminal_workspace_system_roots_still_reject is
+# parametrized on /etc/ssh), then install crawl4ai and graphify (structural
+# code graph — post-commit hook already wired in .husky/post-commit).
+# AST-only extraction runs without any LLM API key; semantic passes use
+# ANTHROPIC_API_KEY when set. Package name on PyPI is "graphifyy" (two y's);
+# CLI command is "graphify". Versions pinned to what the cloud:stable base
+# ships (hadolint DL3013/DL3059).
+RUN mkdir -p /etc/ssh \
+    && pip install --no-cache-dir crawl4ai==0.9.2 graphifyy==0.9.42
+
+# Bake sitecustomize.py so every Python process in this container starts with
+# umask 0o002.  This fires before any application code (including the
+# hermes_cli/config_home.py os.umask(0o007) call that was leaving files at 0o600).
+# All subprocesses (pnpm, Node, bash) inherit the umask on fork.
+# See scripts/sitecustomize.py for the full rationale.
+#
+# Install into BOTH interpreters. Hermes runs from /app/hermes-agent/.venv,
+# while workspace scripts and the Vulpy toolbelt use the system python; either
+# one can write files into the shared checkout, so both need umask 0o002.
+# Destinations are resolved from each interpreter (sysconfig purelib) rather
+# than hardcoded: the base moved 3.11 -> 3.14 in v0.9.0, and a hardcoded path
+# lands sitecustomize.py in a directory no interpreter reads — the shim then
+# silently does nothing.
+COPY scripts/sitecustomize.py /tmp/vulpy-sitecustomize.py
+RUN set -eux; \
+    for py in python3 "${HERMES_VENV_PY}"; do \
+        dest="$("$py" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
+        test -d "$dest"; \
+        install -m 644 /tmp/vulpy-sitecustomize.py "$dest/sitecustomize.py"; \
+        "$py" -c 'import sitecustomize'; \
+        echo "sitecustomize installed into $dest"; \
+    done; \
+    rm /tmp/vulpy-sitecustomize.py
+
+# Download Chromium browser for Playwright (used by crawl4ai), then install
+# Hermes' local browser driver. `agent-browser install` uses the shared cache
+# above; Python Playwright already installs the required Debian libraries.
+RUN crawl4ai-setup || true
+RUN python -m playwright install chromium --with-deps
+RUN node -e 'if (Number(process.versions.node.split(".")[0]) < 24) { throw new Error("agent-browser@0.33.2 requires Node.js 24+") }' \
+    && npm install --global agent-browser@0.33.2 \
+    && agent-browser install \
+    && agent-browser --version
+
+# The bundled full Chromium build currently exits during crashpad startup in
+# this container, before it exposes DevToolsActivePort. The matching headless
+# shell is healthy and supports navigation, snapshots, and screenshots. Expose
+# it through a stable path so browser tooling does not depend on Playwright's
+# versioned cache directory names.
+RUN set -eux; \
+    headless_shell="$(find /opt/hermes/.playwright -type f \
+      -path '*/chrome-headless-shell-linux64/chrome-headless-shell' \
+      -print | sort -V | tail -1)"; \
+    test -n "$headless_shell"; \
+    test -x "$headless_shell"; \
+    ln -sfn "$headless_shell" /opt/hermes/chrome-headless-shell
+ENV AGENT_BROWSER_EXECUTABLE_PATH=/opt/hermes/chrome-headless-shell
+
+# ---------------------------------------------------------------------------
+# mem0_oss memory provider (v0.9.0)
+#
+# Qdrant SERVER support is now NATIVE upstream (#883): the plugin reads
+# MEM0_OSS_QDRANT_URL / _HOST / _PORT / _API_KEY itself and builds a
+# server-mode QdrantClient (op timeout, health cache, state model). The former
+# patch-mem0-oss-qdrant-server.py is retired — it re-implemented exactly these
+# knobs against the older embedded-only plugin.
+#
+# mem0ai itself is baked into the v0.9.0 venv (mem0ai 2.0.18 +
+# qdrant-client 1.19.0), so the old system-python
+# "pip install mem0ai==2.0.10 qdrant-client==1.19.0" layer is gone: it
+# installed a DIFFERENT, older copy into an interpreter Hermes never uses.
+#
+# mem0ai explicit-config precedence (Vulpy patch). Stock mem0ai checks
+# OPENROUTER_API_KEY from the ambient environment BEFORE the explicitly
+# configured api_key/openai_base_url, silently hijacking mem0 traffic to
+# openrouter.ai whenever any unrelated tooling in the same process has an OR
+# key set. Patch: OpenRouter routing only when mem0 has no explicit endpoint/
+# credentials — explicit config always wins over ambient env.
+# Still present in mem0ai 2.0.18 (mem0/llms/openai.py, the
+# `if os.environ.get("OPENROUTER_API_KEY"):  # Use OpenRouter` branch).
+# ---------------------------------------------------------------------------
+COPY extensions/hermes-agent-patches/patch-mem0-openai-explicit-config-precedence.py /tmp/patch-mem0-openai-precedence.py
+# Resolve the module from the HERMES VENV, not the system interpreter, and
+# from the interpreter rather than a hardcoded site-packages path (both the
+# version segment and the interpreter changed in v0.9.0).
+RUN python3 /tmp/patch-mem0-openai-precedence.py \
+      "$(${HERMES_VENV_PY} -c 'import mem0.llms.openai as m; print(m.__file__)')" \
+    && rm /tmp/patch-mem0-openai-precedence.py
+
+# mem0 store re-embed helper. The v0.9.0 base switches the embedder from the
+# Vulpy gateway (vulpy-embed, 1024 dims) to a local llama.cpp nomic server
+# (768 dims), so an existing 1024-dim Qdrant collection must be re-embedded
+# before memory works again. Baked so it needs no network fetch at run time;
+# run with the venv python (it imports qdrant_client).
+COPY scripts/vulpy-mem0-reembed.py /usr/local/bin/vulpy-mem0-reembed.py
+RUN chmod 755 /usr/local/bin/vulpy-mem0-reembed.py
+
+# ---------------------------------------------------------------------------
+# mem0_oss Vulpy gateway provider — RETIRED in v0.9.0.
+#
+# The old patch registered a bespoke `vulpy` mem0 provider (extraction ->
+# `vulpy-default`, embedder -> `vulpy-embed`). mem0_oss now resolves fact
+# extraction from the user's MAIN chat provider (`resolve_provider_full` + env
+# keys + credential pool) — on Vulpy that already IS the gateway, using the
+# gateway's own credentials — and pins the embedder to a local llama.cpp
+# nomic-embed-text server by design (memory content never leaves the machine).
+# Registering a second provider would fight that resolution.
+#
+# What remains is the write-durability fix (mem0 `add(infer=True)` can return an
+# empty result and still report success, silently losing a memory):
+# ---------------------------------------------------------------------------
+COPY extensions/hermes-agent-patches/patch-mem0-oss-explicit-write.py /tmp/patch-mem0-oss-explicit-write.py
+RUN python3 /tmp/patch-mem0-oss-explicit-write.py /app/hermes-agent/plugins/memory/mem0_oss/__init__.py \
+    && rm /tmp/patch-mem0-oss-explicit-write.py
+
+# ---------------------------------------------------------------------------
+# Vulpy model provider profile — registers the Vulpy LLM gateway as a first-
+# class Hermes provider instead of a generic OpenAI-compatible custom endpoint.
+# This lets the provider profile supply per-alias output caps (e.g.
+# vulpy-default -> 8192) so reasoning models do not fall back to Hermes' bare
+# 4096-token default and enter continuation loops.
+# ---------------------------------------------------------------------------
+COPY extensions/hermes-model-providers/vulpy /app/hermes-agent/plugins/model-providers/vulpy
+
+# ---------------------------------------------------------------------------
+# Vulpy context-metadata patch — the registered provider profile maps the
+# gateway URL to provider `vulpy` (a *known* provider), so agent/model_metadata.py
+# skips the authenticated /models probe and falls back to the 256K default,
+# compressing large sessions prematurely. This patch inserts a step-5 `vulpy`
+# branch that resolves per-alias max_input_tokens from the live gateway
+# /v1/models listing via the existing authenticated endpoint-metadata path.
+# ---------------------------------------------------------------------------
+COPY extensions/hermes-agent-patches/patch-vulpy-context-metadata.py /tmp/patch-vulpy-context-metadata.py
+RUN python3 /tmp/patch-vulpy-context-metadata.py /app/hermes-agent/agent/model_metadata.py \
+    && rm /tmp/patch-vulpy-context-metadata.py
+
+# ---------------------------------------------------------------------------
+# Vulpy gateway usage.cost passthrough — the LiteLLM gateway returns exact
+# per-call USD spend in the chat-completions usage.cost field; Hermes was
+# discarding it (transport + normalize_usage + conversation-loop accounting),
+# so session cost stayed $0 and the WebUI cost badge / insights showed
+# nothing. This patch carries usage.cost into CanonicalUsage.actual_cost_usd
+# and prefers it over the models.dev-style estimate (which is unknown for
+# vulpy-* aliases). See patch-vulpy-usage-cost.py docstring for the four
+# exact-anchor substitutions.
+# ---------------------------------------------------------------------------
+COPY extensions/hermes-agent-patches/patch-vulpy-usage-cost.py /tmp/patch-vulpy-usage-cost.py
+RUN python3 /tmp/patch-vulpy-usage-cost.py /app/hermes-agent \
+    && rm /tmp/patch-vulpy-usage-cost.py
+
+# ---------------------------------------------------------------------------
+# Vulpy WebUI extensions — baked into the fox-overlay so they survive restarts
+# and appear as manageable extensions in Settings → Extensions.
+# ---------------------------------------------------------------------------
+COPY extensions/hermes-webui/manifest.json       /app/fox-overlay/webui_static/manifest.json
+COPY extensions/hermes-webui/message-renderer.js /app/fox-overlay/webui_static/message-renderer.js
+# Feature bundle: the Vulpy experience (core, welcome, side panel, env
+# context/actions, profile switcher) ships in BOTH core and pro images —
+# only the predefined role profiles (Multi-Agent Pack) are paid.
+COPY extensions/hermes-webui/features            /app/fox-overlay/webui_static/features
+# Onboarding/asset bundle: static images served under /extensions/images/.
+COPY extensions/hermes-webui/images              /app/fox-overlay/webui_static/images
+# Extension assets must stay world-readable: agent-written checkout files
+# mode 600, and Docker COPY preserves source modes — root-owned 600 files
+# would be unreadable by the non-root WebUI server process.
+# Pro edition: overlay any additional package-owned features from the
+# distribution exporter (starter-pack / multi-agent-pack).
+RUN chmod -R a+rX /app/hermes-agent/plugins/model-providers/vulpy \
+    && if [ "${VULPY_EDITION}" = "pro" ]; then \
+         cp -a /opt/vulpy/packages/starter-pack/extensions/hermes-webui/features/. \
+           /app/fox-overlay/webui_static/features/ 2>/dev/null || true; \
+       fi \
+    && chmod 644 /app/fox-overlay/webui_static/message-renderer.js \
+    && chmod -R a+rX /app/fox-overlay/webui_static/features \
+    && chmod -R a+rX /app/fox-overlay/webui_static/images
+ENV HERMES_WEBUI_EXTENSION_MANIFEST=manifest.json
+
+# Patch the baked WebUI shell at build time:
+# 1. brand-webui.py: set default theme to light, brand every browser-title path
+#    (including Python-generated login/restart pages), replace favicon/PWA set.
+# 2. patch-ui.js.py: inject the message-renderer extension seam into ui.js.
+COPY extensions/hermes-webui/scripts/ /tmp/webui-patches/
+COPY extensions/hermes-webui/branding               /tmp/vulpy-webui-branding
+RUN python3 /tmp/webui-patches/brand-webui.py /app/hermes-webui /tmp/vulpy-webui-branding \
+    && rm -rf /tmp/webui-patches/brand-webui.py /tmp/vulpy-webui-branding
+COPY extensions/hermes-webui/patch-ui.js.py /tmp/patch-ui.js.py
+COPY extensions/hermes-webui/host-transcript-store.js /tmp/host-transcript-store.js
+RUN python3 /tmp/patch-ui.js.py \
+        /app/hermes-webui/static/ui.js \
+    && rm /tmp/patch-ui.js.py /tmp/host-transcript-store.js
+
+# Vulpy Commerce Browser tab: extend the host workspace active-tab state with
+# the runtime-injected Browser tab. The patcher is exact-anchor/idempotent and
+# fails the image build if the upstream switcher shape changes.
+
+RUN python3 /tmp/webui-patches/patch-webui-workspace-browser.py \
+        /app/hermes-webui/static/workspace.js \
+    && rm /tmp/webui-patches/patch-webui-workspace-browser.py
+
+# Mission order: pinned Vulpy missions sort by mission_order (0 first) on
+# the sidebar instead of newest-first timestamp.
+RUN python3 /tmp/webui-patches/patch-webui-mission-order.py \
+    && rm /tmp/webui-patches/patch-webui-mission-order.py
+
+# CSP self-origin: allow the WebUI's own serving origin in connect-src /
+# frame-src so side-panel iframe tabs work on any public edge hostname.
+RUN python3 /tmp/webui-patches/patch-webui-self-origin-csp.py \
+    && rm /tmp/webui-patches/patch-webui-self-origin-csp.py
+
+# CSP frame-ancestors: make who-may-embed-the-WebUI configurable via
+# HERMES_WEBUI_CSP_FRAME_ANCESTORS_EXTRA (default 'none' when unset, so the
+# lockdown is unchanged unless an operator opts in, e.g. a demo shell iframe).
+RUN python3 /tmp/webui-patches/patch-webui-csp-frame-ancestors.py \
+    /app/hermes-webui/api/helpers.py \
+    && rm /tmp/webui-patches/patch-webui-csp-frame-ancestors.py
+
+# Extensions media path: /extensions/ MEDIA refs serve same-origin directly
+# instead of api/media (which 404s them outside its allowed roots).
+RUN python3 /tmp/webui-patches/patch-webui-extensions-media-path.py \
+    && rm /tmp/webui-patches/patch-webui-extensions-media-path.py
+
+# ---------------------------------------------------------------------------
+# Push approval guardrail (issue #93): make ANY `git push` trigger the
+# dangerous-command approval popup. Upstream gates force-push only; a plain
+# `git push` is still ungated, so this is not redundant.
+#
+# v0.9.0 moved the pattern list out of tools/approval.py (now a shim over
+# approval.gate) into approval/detection/patterns.py. Both guardrails target
+# that module now. The patch scripts fail the build loudly if the anchor moves
+# (upgrade drift), so the guardrail can never silently disappear.
+# ---------------------------------------------------------------------------
+COPY extensions/hermes-push-guardrail/patch-approval.py /tmp/patch-approval.py
+RUN python3 /tmp/patch-approval.py \
+        /app/hermes-agent/approval/detection/patterns.py \
+    && rm /tmp/patch-approval.py
+
+# ---------------------------------------------------------------------------
+# Structural "delete in root path" approval gate: `rm /tmp/<file>` (single,
+# non-recursive, no glob) stops popping a false approval positive, while a
+# second absolute target in the SAME command (`rm /tmp/x /etc/passwd`), a
+# recursive delete, a glob, `..`, `bash -c '...'`, `echo hi; rm ...` and
+# `$(rm ...)` all stay gated. The stock pattern list is left unmodified; the
+# command is split into shell segments and only provably-safe /tmp file
+# deletes are exempted. (The retired patch-approval-tmp-rm.py appended a
+# lookahead to the pattern, which could only inspect ONE path position — that
+# is why `rm /tmp/x /etc/passwd` slipped through.) Must run AFTER the push
+# guardrail (shared anchor; order keeps the file shape predictable). Same
+# fail-loud contract as above, and it refuses a tree that still carries the
+# retired lookahead.
+# ---------------------------------------------------------------------------
+COPY extensions/hermes-push-guardrail/patch-approval-rm-segments.py /tmp/patch-approval-rm-segments.py
+RUN python3 /tmp/patch-approval-rm-segments.py \
+        /app/hermes-agent/approval/detection/patterns.py \
+    && rm /tmp/patch-approval-rm-segments.py
+
+# ---------------------------------------------------------------------------
+# Fox-overlay patch-anchor gate: run every agent monkey-patch's apply()
+# against the baked hermes-agent NOW, at build time. Upstream refactors break
+# exact-source anchors; historically that surfaced as one WARNING at boot and
+# silently broken chats (runs dying with infinite typing dots). Failing the
+# build here makes the drift loud and immediate — bump the base image pin
+# deliberately and refresh the anchor (or mark the patch absorbed) in the
+# same change. The same check re-runs at container boot via
+# scripts/hermes-fox-entrypoint.sh for defense in depth.
+#
+# Runs under the HERMES VENV with PYTHONPATH=/app/hermes-agent: the overlay
+# modules import the live `agent`/`cron` packages, which the v0.9.0 base only
+# exposes to its own venv (the old editable install that put /app/hermes-agent
+# on the system interpreter's sys.path is gone).
+#
+# The former build-time fixer (patch-fox-overlay-drift.py) is retired: against
+# the v0.9.0 base every overlay monkey-patch applies to pristine upstream, so
+# there is nothing left to repair before verifying.
+# ---------------------------------------------------------------------------
+COPY scripts/check-fox-overlay-patches.py /tmp/check-fox-overlay-patches.py
+RUN set -eux; \
+    PYTHONPATH=/app/hermes-agent "${HERMES_VENV_PY}" /tmp/check-fox-overlay-patches.py; \
+    rm /tmp/check-fox-overlay-patches.py
+
+# Umask hardening (2026-08-26): the managed-home initializer flips umask to
+# 0o007 (hermes_cli/config_home.py in v0.9.0; hermes_cli/config.py before), so
+# agent files written in that window land 600/660 — no group access. On
+# shared-GID installs the host deploy user then cannot git-add/pull/stash over
+# them ("cannot hash ... Permission denied"). Force 0o002 so agent-written
+# files are always group-rw, regardless of write time.
+COPY extensions/hermes-agent-patches/patch-hermes-umask.py /tmp/patch-hermes-umask.py
+RUN python3 /tmp/patch-hermes-umask.py && rm /tmp/patch-hermes-umask.py
+
+# ---------------------------------------------------------------------------
+# Empty tool_calls guard — NOW NATIVE UPSTREAM (v0.9.0). The pre-call
+# sanitizer calls agent_runtime_helpers._drop_empty_tool_calls_arrays(), whose
+# docstring names the exact DeepSeek V4 `tool_calls: []` HTTP 400 this patch
+# existed to prevent. patch-agent-empty-tool-calls.py retired.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Continuation scaffolding + length-continuation boost + session-DB recovery
+# are ALL NATIVE in v0.9.0 — this batch is retired.
+#
+# The output-length recovery machinery moved out of
+# agent/conversation_loop.py into agent/turn_truncation.py, which now ships:
+#   * collapse_continuation_trail() — drops the turn's
+#     `_length_continuation_fragment`/`_nudge` rows and appends one joined
+#     assistant row, so no assistant->assistant adjacency is left behind
+#     (replaces patch-agent-strip-continuation-scaffolding.py);
+#   * boosted_output_cap() — output budget for retry n `base·2ⁿ`, clamped to
+#     the model's known output limit (replaces
+#     patch-agent-length-continuation-boost.py);
+#   * _try_activate_fallback(reason=FailoverReason.incomplete_response) after
+#     the continuation ceiling (same patch's fallback half).
+#
+# state.db handle recovery is now in hermes_state.SessionDB itself: the `_held`
+# decorator's _enter() reopens a closed store, and _refuse_reopen() refuses
+# when the file was swapped (StoreReplaced) or is latched corrupt
+# (StoreQuarantined) — stricter than the old bounded-retry patch
+# (patch-session-db-recovery.py retired).
+# ---------------------------------------------------------------------------
+
+# Bounded provider-agnostic compression admission: refuse unsafe synchronous
+# compaction before it can monopolize the request/SSE process.
+
+RUN python3 /tmp/webui-patches/patch-compression-admission.py /app/hermes-agent/agent/conversation_compression.py && rm /tmp/webui-patches/patch-compression-admission.py
+
+# ---------------------------------------------------------------------------
+# Frontend tools (#144): register the create_chart / render_preview stubs on
+# the api_server platform. Writes tools/frontend_tools.py, adds it to
+# tools/registry.py's _TOOL_MODULES discovery tuple, and wires the static
+# "frontend" toolset into the hermes-api-server / hermes-cli composites in
+# tools/toolsets.py. Fails loudly on anchor drift.
+#
+# v0.9.0: the root toolsets.py is a shim — the real module is tools/toolsets.py,
+# and built-in tools are discovered from an explicit tuple rather than a
+# directory scan.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-agent-frontend-tools.py \
+        /app/hermes-agent/tools/toolsets.py \
+        /app/hermes-agent/tools \
+    && rm /tmp/webui-patches/patch-agent-frontend-tools.py
+
+# ---------------------------------------------------------------------------
+# Native run-events fan-out + SSE keep-alive — BOTH NOW NATIVE in v0.9.0.
+#
+# * Fan-out: the run-event queue is a `_RunStream` with
+#   `subscribers: set[asyncio.Queue]` (attach/detach per SSE client), so the
+#   WebUI gateway bridge and the assistant-ui pane can both subscribe.
+#   The old patch's `GET /api/sessions/{id}/active-run` endpoint is no longer
+#   consumed (the island has no active-run call any more), so it is retired
+#   too — patch-api-server-runs-fanout.py deleted.
+# * Keep-alive: upstream writes `: keepalive` on
+#   CHAT_COMPLETIONS_SSE_KEEPALIVE_SECONDS (10s) and the WebUI proxy patch
+#   (patch-webui-sidecar-proxy-sse-stream.py) treats idle socket reads as
+#   "keep waiting", so the 5s heartbeat override is no longer needed —
+#   patch-api-server-runs-heartbeat.py deleted.
+# ---------------------------------------------------------------------------
+# NOTE: patch-webui-sidecar-proxy-sse-idle.py REMOVED (2026-08-14) — its target
+# (the streaming `_stream_extension_sidecar_proxy_response` with a
+# `chunk = response.read(chunk_size)` loop) was refactored away upstream; the
+# sidecar proxy is now buffered-only via _read_extension_sidecar_proxy_body.
+# The pane's SSE streaming restore (proxy SSE path for text/event-stream) is a
+# NEW patcher tracked in the optimistic-UI batch — see
+# .work/tasks/optimistic-ui-event-bus.md.
+
+# ---------------------------------------------------------------------------
+# Gateway-mode approvals + durable YOLO — NOW NATIVE in v0.9.0 (retired).
+#
+# * Approval visibility: the WebUI owns a native pending-approval mirror
+#   (api/route_approvals.py: submit_gateway_pending_mirror, gateway_pending_mirror,
+#   approval SSE) fed by the gateway's approval.request events on the session /
+#   runs stream, and the gateway's approval events carry their own identity.
+#   patch-approval-gateway-read.py retired.
+# * YOLO: upstream rebuilt it WebUI-owned per-session state
+#   (set_session_yolo_enabled / session_yolo_state with revision+epoch guards),
+#   auto-approves gateway run approvals at the WebUI boundary
+#   (_settle_gateway_run_approval -> _auto_approve_gateway_run), and relays deny
+#   reasons natively (_settle_gateway_entry(..., reason=...)).  The old
+#   /v1/yolo endpoint, durable approval_mode.json store and boot re-apply are
+#   gone, and with them the `pending_confirm` pill state —
+#   patch-approval-yolo-durable.py and patch-webui-yolo-pill-confirm.py retired.
+#   (Upstream deliberately keeps YOLO in-memory: a restart clears auto-approve.)
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Cross-session approval listing (issue #136): the WebUI's global banner polls
+# GET /v1/approvals/pending on the gateway to surface approvals from sessions
+# the WebUI has never streamed (delegated children live in the gateway). The
+# endpoint used to come from patch-api-server-runs-steer.py, whose steer half
+# is native in v0.9.0; this restores ONLY the approval listing against the new
+# run-status model (`_run_statuses[run_id]["approval"]` while parked).
+# ---------------------------------------------------------------------------
+RUN python3 /tmp/webui-patches/patch-api-server-approvals-pending.py \
+        /app/hermes-agent/gateway/platforms/api_server_runs.py \
+        /app/hermes-agent/gateway/platforms/api_server.py \
+    && rm /tmp/webui-patches/patch-api-server-approvals-pending.py
+
+# ---------------------------------------------------------------------------
+# Opt-out assistant-ui sidecar pagination compat: the island (multi-container
+# opt-in via __HERMES_AUI_USE_SIDECAR__) calls
+# GET /api/sessions/{id}/messages?limit&offset with NO `order` and reads a
+# top-level `total`. v0.9.0 defaults to oldest when order is omitted and dropped
+# `total` — restore both so sidecar mode pages from the newest end and indexes
+# rows correctly for truncate/branch.
+# ---------------------------------------------------------------------------
+RUN python3 /tmp/webui-patches/patch-api-server-session-messages-compat.py \
+        /app/hermes-agent/gateway/platforms/api_server.py \
+    && rm /tmp/webui-patches/patch-api-server-session-messages-compat.py
+
+# #136 gateway-mode legacy surfaces: cross-session approvals + read-only
+# children sidebar; global approval banner (round 4 wiring). The steer branch is
+# retired (native upstream); the cross-session collector seeds a local mirror
+# from the gateway listing so the banner's answer can relay.
+
+RUN python3 /tmp/webui-patches/patch-webui-gateway-legacy-surfaces.py \
+        /app/hermes-webui/api/runner_client.py \
+        /app/hermes-webui/api/streaming.py \
+        /app/hermes-webui/api/routes.py \
+    && rm /tmp/webui-patches/patch-webui-gateway-legacy-surfaces.py
+
+RUN python3 /tmp/webui-patches/patch-webui-global-approval-banner.py \
+        /app/hermes-webui/static/messages.js \
+    && rm /tmp/webui-patches/patch-webui-global-approval-banner.py
+
+# Vulpy Cloud provider display name: register "vulpy" in the WebUI's static
+# _PROVIDER_DISPLAY map so every model-catalog builder renders "Vulpy Cloud"
+# for the gateway provider group (the plugin-aware path would otherwise be
+# skipped and the label fell back to title-case "Vulpy").
+
+RUN python3 /tmp/webui-patches/patch-webui-vulpy-display-name.py /app/hermes-webui/api/config.py \
+    && rm /tmp/webui-patches/patch-webui-vulpy-display-name.py
+
+# Vulpy Cloud model labels: wire profile.model_labels (defined in the vulpy
+# provider plugin) through api/plugin_providers.py + api/config.py so the
+# picker shows friendly names ("DeepSeek V4 Flash") instead of raw gateway
+# aliases. The gateway's /v1/models is OpenAI-shaped (id only), so labels
+# live in the plugin.
+
+RUN python3 /tmp/webui-patches/patch-webui-vulpy-model-labels.py \
+        /app/hermes-webui/api/config.py \
+        /app/hermes-webui/api/plugin_providers.py \
+    && rm /tmp/webui-patches/patch-webui-vulpy-model-labels.py
+
+# Vulpy Cloud reasoning-effort chip: register vulpy-* models in the WebUI's
+# heuristic reasoning-effort resolver so the composer shows the reasoning
+# chip for Vulpy aliases (which route to DeepSeek V4 Flash, Claude Sonnet 4,
+# all reasoning-capable).
+
+RUN python3 /tmp/webui-patches/patch-webui-vulpy-reasoning.py /app/hermes-webui/api/config.py \
+    && rm /tmp/webui-patches/patch-webui-vulpy-reasoning.py
+
+# Vulpy Cloud provider settings: `vulpy` is a REGISTERED model-provider
+# profile (bundled plugin) that also appears in WebUI's static display map,
+# so is_plugin_model_provider() (plugin-only) is False and the plugin
+# discovery path suppresses its profile env var + live/fallback models. This
+# patcher adds a SEPARATE registered-profile path (registered_* helpers in
+# api/plugin_providers.py) that does NOT depend on plugin-only semantics:
+#   - Settings → Providers resolves the Vulpy API key via VULPY_API_KEY (the
+#     profile's declared primary env var);
+#   - get_providers() surfaces the registered profile's live catalog, falling
+#     back to profile.fallback_models, and applies profile.model_labels;
+#   - the existing plugin-only model branch and the generic POST
+#     /api/models/refresh invalidation are untouched.
+
+RUN python3 /tmp/webui-patches/patch-webui-vulpy-provider-settings.py \
+        /app/hermes-webui/api/providers.py \
+        /app/hermes-webui/api/plugin_providers.py \
+    && rm /tmp/webui-patches/patch-webui-vulpy-provider-settings.py
+
+# Vulpy Cloud provider card: remove the Show/Hide API-key reveal toggle.
+# The toggle is non-functional for Vulpy (revealing an already-rotated
+# VULPY_API_KEY adds no value and risks visual key exposure). The removal is
+# VULPY-ONLY: the configurable-provider branch is shared by every API-key
+# provider, so the patcher wraps the toggle creation + append in a
+# `p.id!=='vulpy'` guard. OpenRouter and all other providers keep their
+# working toggle. The API key input stays type=password / autocomplete=off;
+# Save (POST /api/providers), Remove, and Refresh models are untouched.
+
+RUN python3 /tmp/webui-patches/patch-webui-vulpy-remove-show.py \
+        /app/hermes-webui/static/panels.js \
+    && rm /tmp/webui-patches/patch-webui-vulpy-remove-show.py
+
+# ---------------------------------------------------------------------------
+# Hermes Event Bus host emits (#142, optimistic UI): inject the HermesBus
+# singleton + _hermesBusEmit helper at the top of ui.js (loads first) and
+# emit calls at the host lifecycle anchors — message-sent / run-started /
+# run-completed (done|cancel|error) in messages.js, session-changed in
+# sessions.js (_setActiveSessionUrl — every session-change path funnels
+# through it), steer-sent in commands.js. The assistant-ui pane subscribes
+# and renders instantly instead of waiting for the settled poll.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-event-bus.py \
+        /app/hermes-webui/static/ui.js \
+        /app/hermes-webui/static/sessions.js \
+        /app/hermes-webui/static/commands.js \
+        /app/hermes-webui/static/messages.js \
+    && rm /tmp/webui-patches/patch-webui-event-bus.py
+
+# ---------------------------------------------------------------------------
+# MEDIA token boundary (2026-08-29): only STANDALONE MEDIA:<abs-path-or-url>
+# is treated as media; prose/inline-code mentions like `MEDIA:` stay literal
+# text instead of becoming 📎 attachment links. Fail-loud + idempotent.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-media-tokens.py \
+        /app/hermes-webui/static/ui.js \
+    && rm /tmp/webui-patches/patch-webui-media-tokens.py
+
+RUN python3 /tmp/webui-patches/patch-webui-markdown-media.py \
+        /app/hermes-webui/static/ui.js \
+    && rm /tmp/webui-patches/patch-webui-markdown-media.py
+
+# ---------------------------------------------------------------------------
+# Markdown MEDIA server support (2026-08-30): allow .md/.markdown/.mdx through
+# /api/media for the session-media token allow-list (MIME map + text/markdown)
+# and strip trailing ** / * from token refs so **MEDIA:/x.md** resolves.
+# Fail-loud + idempotent.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-markdown-media-server.py \
+        /app/hermes-webui/api \
+    && rm /tmp/webui-patches/patch-webui-markdown-media-server.py
+
+# ---------------------------------------------------------------------------
+# Frontend tools (#144): inject the registry-derived frontend-tools block
+# into the gateway runs-request instructions so the model knows the pane can
+# render charts client-side. Reads $HERMES_WEBUI_EXTENSION_DIR/.../registry.json
+# at request time; no-op when the registry is missing. Fails loudly on anchor
+# drift.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-frontend-tools.py \
+        /app/hermes-webui/api/gateway_chat.py \
+    && rm /tmp/webui-patches/patch-webui-frontend-tools.py
+
+# ---------------------------------------------------------------------------
+# Per-session WebUI access-mode propagation: the browser client POSTs its
+# actual page origin ({session_id, mode, origin} — tailscale/public/local)
+# to POST /api/access-mode, the server persists it per session under
+# .agent/access-mode/<session_id>.json, and _webui_ephemeral_system_prompt()
+# appends a COMPACT per-session access-mode block to EVERY agent run so link
+# replies match the operator's real access path (fixes the flawed global
+# "prefer Tailscale whenever the sidecar is up" rule, f9dd6975). The seam
+# covers the default legacy in-process backend AND both gateway paths.
+# Fails loudly on anchor drift.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-access-mode.py \
+        /app/hermes-webui/api/routes.py \
+        /app/hermes-webui/api/streaming.py \
+    && rm /tmp/webui-patches/patch-webui-access-mode.py
+
+# ---------------------------------------------------------------------------
+# Stream tool args (#144 follow-up): frontend tools (charts) must render
+# WHILE the tool is running, not only after the settled poll. The gateway's
+# tool-progress start payload carries no args, and gateway_chat.py drops
+# non-dict args — both patched so streaming args (dict or JSON string, under
+# "args"/"arguments") reach the pane live. Fails loudly on anchor drift.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-stream-tool-args.py \
+        /app/hermes-agent/gateway/platforms/api_server_runs.py \
+        /app/hermes-webui/api/gateway_chat.py \
+    && rm /tmp/webui-patches/patch-stream-tool-args.py
+
+# ---------------------------------------------------------------------------
+# WebUI sidecar proxy auth re-injection (2026-08-14): parallel rewrite of the
+# extension sidecar dropped the server-side Bearer injection — every API-server
+# call through the proxy arrived unauthenticated → 401 and the pane showed no
+# messages. Restores Bearer forwarding in extensions.py and routes.py.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-sidecar-proxy-auth.py \
+        /app/hermes-webui/api/extensions.py \
+        /app/hermes-webui/api/routes.py \
+    && rm /tmp/webui-patches/patch-webui-sidecar-proxy-auth.py
+
+# ---------------------------------------------------------------------------
+# Sidecar proxy SSE pass-through (#142): the proxy is buffered-only
+# (_read_extension_sidecar_proxy_body reads the whole body), so an infinite
+# text/event-stream upstream (the pane's EventSource to /v1/runs/{id}/events)
+# blocks a handler thread up to the 10s timeout → 502 → reconnect → thread-pool
+# exhaustion → page freeze. Restores a streaming path for text/event-stream
+# responses (filtered headers, close_connection, end_sse_headers, 10s idle
+# keep-waiting reset per chunk). Buffered path untouched for everything else.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-sidecar-proxy-sse-stream.py \
+        /app/hermes-webui/api/routes.py \
+    && rm /tmp/webui-patches/patch-webui-sidecar-proxy-sse-stream.py
+
+# ---------------------------------------------------------------------------
+# Sidecar proxy max response bytes (2026-08-14): the extension sidecar proxy
+# buffers whole upstream responses capped at 512 KiB; the message-renderer
+# pane's session polls (40 full messages) exceed that on heavy transcripts →
+# 502 {"error": "Extension sidecar response too large"} until compaction
+# shrinks the payload. Bump default to 8 MiB + HERMES_WEBUI_SIDECAR_MAX_RESPONSE_BYTES
+# override (read in routes.py, so tuning needs no rebuild).
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-sidecar-proxy-max-response.py \
+        /app/hermes-webui/api/routes.py \
+    && rm /tmp/webui-patches/patch-webui-sidecar-proxy-max-response.py
+
+# ---------------------------------------------------------------------------
+# loadSession pane short-path (2026-08-14): when the assistant-ui pane owns
+# the transcript, skip the expensive host-transcript work on every session
+# switch (draft save, INFLIGHT snapshot, scroll reset, render-window expansion)
+# — visible as "browser laggy" on 1000+ message threads. The pane reads its
+# own bounded tail; the host only needs metadata + stream teardown/rearm.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-loadsession-short-path.py \
+        /app/hermes-webui/static/sessions.js \
+    && rm /tmp/webui-patches/patch-webui-loadsession-short-path.py
+
+# ---------------------------------------------------------------------------
+# Cross-session stream-leak guards (2026-08-16): the pane short path closes
+# the old session's per-turn chat stream; these host-side guards are defense
+# in depth so an abandoned /api/chat/stream can never render into a different
+# session's pane (closeLiveStream stale-global cleanup, _doRender and
+# _restoreSettledSession pane guards, appendThinking owner guard).
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-stream-switch-leak.py \
+        /app/hermes-webui/static/messages.js \
+        /app/hermes-webui/static/ui.js \
+    && rm /tmp/webui-patches/patch-webui-stream-switch-leak.py
+
+# ---------------------------------------------------------------------------
+# YOLO pill pending-confirm state — RETIRED in v0.9.0 (see the approval/YOLO
+# note above: durable YOLO and its `pending_confirm` marker are gone).
+# patch-webui-yolo-pill-confirm.py retired.
+#
+# ORDERING: the last messages.js patcher in this build is
+# patch-webui-send-wait-session.py below.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Stream-finalize integrity patch (2026-08-26): the patcher composes with the
+# boot-time paint-first patch below. Keep it in the image as a tool; do NOT run
+# it here against the pristine upstream messages.js, because its anchor is the
+# paint-first output rather than the upstream settle block.
+# ---------------------------------------------------------------------------
+COPY extensions/hermes-webui/scripts/patch-webui-stream-finalize-settle.py /usr/local/bin/patch-webui-stream-finalize-settle.py
+
+# Session-store bounds (2026-08-26): cap persisted bodies, cache parsed session
+# files, and serve stale session-list data during rebuild lock contention.
+# Retention is dry-run by default and archives oversized sessions only with
+# explicit --apply; it never deletes request dumps.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-session-store-bounds.py \
+        /app/hermes-webui/api/models.py \
+    && rm /tmp/webui-patches/patch-session-store-bounds.py
+
+# Session-list cache stale-serve + background rebuild — NOW NATIVE UPSTREAM
+# (v0.9.0). api/route_session_list_cache.py tracks in-flight rebuilds
+# (`inflight_rebuilds`, `_SESSIONS_CACHE_INFLIGHT`) and exposes an explicit
+# `allow_stale` probe status, and the session list is stamped per build. The
+# former patch-session-list-cache-stale-on-wait.py and
+# patch-session-list-cache-background-rebuild.py are retired.
+COPY scripts/vulpy-session-retention.sh /usr/local/bin/vulpy-session-retention.sh
+RUN chmod +x /usr/local/bin/vulpy-session-retention.sh
+
+# ---------------------------------------------------------------------------
+# Input/session-sync guard (2026-08-25): after a page refresh the host
+# restores the saved session asynchronously (loadSession). Sending during
+# that window — typing + Enter, send button, suggestion tile, edit/regenerate
+# — used to hit `if(!S.session){await newSession()}` in messages.js send()
+# and spawn a fresh session, silently diverging the transcript from the
+# restored one. Patch send() to wait (bounded) for the restore before
+# falling back to newSession(); the pane's hostSendText has the matching
+# island-side guard. Fails loudly on anchor drift.
+#
+# ORDERING: this patch must run LAST of all messages.js patches — it anchors
+# on `async function send(){` and the `if(!S.session){await newSession();...}`
+# fallback, so any earlier messages.js patch that rewrites send() would move
+# those anchors and this build step would fail loudly. Keep it after every
+# other `.../static/messages.js` RUN (event-bus, stream-switch-leak,
+# global-approval-banner, etc.) — this position is the last messages.js
+# patcher in the build.
+# ---------------------------------------------------------------------------
+
+RUN python3 /tmp/webui-patches/patch-webui-send-wait-session.py \
+        /app/hermes-webui/static/messages.js \
+    && rm /tmp/webui-patches/patch-webui-send-wait-session.py
+
+# ---------------------------------------------------------------------------
+# Run steer — NOW NATIVE UPSTREAM (v0.9.0): gateway/platforms/api_server.py
+# registers ("run_steer", ("POST", "/v1/runs/{run_id}/steer")) in its endpoint
+# table, and the WebUI forwards steer to the live gateway run (#7919). The
+# former patch-api-server-runs-steer.py is retired.
+#
+# Cross-session approvals (GET /v1/approvals/pending) are still NOT upstream —
+# that half lives on in patch-webui-gateway-legacy-surfaces.py (its gateway
+# fetch degrades to the local mirror when the endpoint is absent).
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Drop the vestigial in-container tailscaled program inherited from the base
+# image: this container has no /dev/net/tun and no NET_ADMIN, so it can never
+# start (it sits in BACKOFF forever and spams the logs). Tailscale is a sidecar
+# container here (docker-compose.hermes-tailscale.yml), not an in-container
+# supervisor program.
+# ---------------------------------------------------------------------------
+RUN python3 -c 'import re; p="/etc/supervisor/supervisord.conf"; s=open(p).read(); n=re.sub(r"(?ms)^\[program:tailscaled\]\n.*?(?=^\[|\Z)","",s); open(p,"w").write(n); print("tailscaled program removed" if n!=s else "tailscaled program already absent")'
+
+# Keep the stock entrypoint running as root (matches the base image): it does
+# the pruned workspace chown, /data ownership, and supervisord hand-off as root.
+USER root
+# Build-time user guard (issue #108): Docker resolves the image's Config.User
+# only at container CREATE time, so a trailing USER naming a user missing from
+# the base image (e.g. the 2026-08-10 'USER hermes' — the cloud:stable
+# non-root user is 'foxinthebox') builds fine but yields a container that can
+# never start. The trailing RUN id forces the final USER to be resolved at
+# build time, so an invalid future USER fails the BUILD instead of producing a
+# poison image. Keep this RUN as the very last instruction, after the final
+# USER.
+RUN id
